@@ -23,6 +23,13 @@ DARAJA_PASSKEY = os.getenv("DARAJA_PASSKEY", "")
 SHORTCODE = os.getenv("SHORTCODE", "174379")
 CALLBACK_URL = os.getenv("CALLBACK_URL", "")
 
+AIRTEL_ENV = os.getenv("AIRTEL_ENV", "sandbox")
+AIRTEL_CLIENT_ID = os.getenv("AIRTEL_CLIENT_ID", "")
+AIRTEL_CLIENT_SECRET = os.getenv("AIRTEL_CLIENT_SECRET", "")
+
+SAFARICOM_PREFIXES = ("25470", "25471", "25472", "25474", "25475", "25476", "25479", "25411")
+AIRTEL_PREFIXES = ("25473", "25478", "25410")
+
 app = FastAPI(title="Shop Inventory POS Backend")
 app.add_middleware(
     CORSMiddleware,
@@ -49,6 +56,23 @@ def require_shop_token(x_shop_token: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="Invalid or missing X-Shop-Token")
 
 
+def normalize_kenya_phone(raw: str) -> str:
+    digits = "".join(ch for ch in raw.strip() if ch.isdigit())
+    if digits.startswith("0") and len(digits) == 10:
+        return "254" + digits[1:]
+    if digits.startswith("254") and len(digits) == 12:
+        return digits
+    return digits
+
+
+def detect_rail(phone_254: str) -> str:
+    if phone_254.startswith(SAFARICOM_PREFIXES):
+        return "SAFARICOM_STK"
+    if phone_254.startswith(AIRTEL_PREFIXES):
+        return "AIRTEL_PUSH"
+    return "MANUAL_BANK_OR_PORTED"
+
+
 @app.on_event("startup")
 def on_startup() -> None:
     if not MONGODB_URI:
@@ -57,6 +81,7 @@ def on_startup() -> None:
     db.products.create_index("barcode", unique=True)
     db.sales.create_index("idempotency_key", unique=True)
     db.stk_requests.create_index("checkout_request_id", unique=True, sparse=True)
+    db.prompt_requests.create_index("request_id", unique=True)
     db.gateway_events.create_index("event_fingerprint", unique=True)
 
     defaults = [
@@ -102,6 +127,14 @@ class StkRequest(BaseModel):
     amount: int
     account_ref: str = "SHOP-POS"
     sale_idempotency_key: Optional[str] = None
+
+
+class PromptRequest(BaseModel):
+    target: str
+    amount: int
+    account_ref: str = "SHOP-POS"
+    sale_idempotency_key: Optional[str] = None
+    force_rail: Optional[str] = None
 
 
 @app.get("/health")
@@ -201,22 +234,10 @@ async def daraja_token() -> str:
         return res.json()["access_token"]
 
 
-@app.post("/api/payments/stk/initiate")
-async def initiate_stk(
-    req: StkRequest,
-    x_shop_token: Optional[str] = Header(default=None),
-) -> dict[str, Any]:
-    require_shop_token(x_shop_token)
+async def _send_daraja_stk(phone: str, amount: int, account_ref: str, sale_key: Optional[str]) -> dict[str, Any]:
     if not CALLBACK_URL:
         raise HTTPException(status_code=500, detail="CALLBACK_URL is not configured")
     token = await daraja_token()
-
-    phone = req.phone.strip()
-    if phone.startswith("0"):
-        phone = "254" + phone[1:]
-    elif phone.startswith("+"):
-        phone = phone[1:]
-
     ts = datetime.now().strftime("%Y%m%d%H%M%S")
     password = base64.b64encode(f"{SHORTCODE}{DARAJA_PASSKEY}{ts}".encode()).decode()
     base = "https://sandbox.safaricom.co.ke" if DARAJA_ENV == "sandbox" else "https://api.safaricom.co.ke"
@@ -226,12 +247,12 @@ async def initiate_stk(
         "Password": password,
         "Timestamp": ts,
         "TransactionType": "CustomerPayBillOnline",
-        "Amount": int(req.amount),
+        "Amount": int(amount),
         "PartyA": phone,
         "PartyB": SHORTCODE,
         "PhoneNumber": phone,
         "CallBackURL": CALLBACK_URL,
-        "AccountReference": req.account_ref,
+        "AccountReference": account_ref,
         "TransactionDesc": "Shop POS Checkout",
     }
 
@@ -252,9 +273,9 @@ async def initiate_stk(
             {
                 "$setOnInsert": {
                     "checkout_request_id": checkout_id,
-                    "sale_idempotency_key": req.sale_idempotency_key,
+                    "sale_idempotency_key": sale_key,
                     "phone": phone,
-                    "amount": int(req.amount),
+                    "amount": int(amount),
                     "status": "PENDING",
                     "created_at": datetime.now(timezone.utc).isoformat(),
                 }
@@ -262,6 +283,122 @@ async def initiate_stk(
             upsert=True,
         )
     return data
+
+
+async def _send_airtel_push(phone: str, amount: int, ref_id: str) -> dict[str, Any]:
+    if not AIRTEL_CLIENT_ID or not AIRTEL_CLIENT_SECRET:
+        raise HTTPException(
+            status_code=501,
+            detail="Airtel Money credentials not configured; use MANUAL_REF fallback or bank rail",
+        )
+    base = "https://openapiuat.airtel.africa" if AIRTEL_ENV == "sandbox" else "https://openapi.airtel.africa"
+    async with httpx.AsyncClient(timeout=20) as client_http:
+        tok = await client_http.post(
+            f"{base}/auth/oauth2/token",
+            json={
+                "client_id": AIRTEL_CLIENT_ID,
+                "client_secret": AIRTEL_CLIENT_SECRET,
+                "grant_type": "client_credentials",
+            },
+        )
+        tok.raise_for_status()
+        access_token = tok.json()["access_token"]
+        local_phone = phone[3:] if phone.startswith("254") else phone
+        res = await client_http.post(
+            f"{base}/merchant/v1/payments/",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "X-Country": "KE",
+                "X-Currency": "KES",
+            },
+            json={
+                "reference": ref_id,
+                "subscriber": {"country": "KE", "currency": "KES", "msisdn": local_phone},
+                "transaction": {"amount": int(amount), "country": "KE", "currency": "KES", "id": ref_id},
+            },
+        )
+        res.raise_for_status()
+        return res.json()
+
+
+@app.post("/api/payments/stk/initiate")
+async def initiate_stk(
+    req: StkRequest,
+    x_shop_token: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    require_shop_token(x_shop_token)
+    phone = normalize_kenya_phone(req.phone)
+    return await _send_daraja_stk(phone, req.amount, req.account_ref, req.sale_idempotency_key)
+
+
+@app.post("/api/payments/prompt/initiate")
+async def initiate_prompt(
+    req: PromptRequest,
+    x_shop_token: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    require_shop_token(x_shop_token)
+    if req.amount <= 0:
+        raise HTTPException(status_code=400, detail="Amount must be positive")
+
+    phone = normalize_kenya_phone(req.target)
+    rail = req.force_rail or (detect_rail(phone) if len(phone) == 12 else "MANUAL_BANK_OR_PORTED")
+    request_id = hashlib.sha256(
+        f"{req.sale_idempotency_key or req.account_ref}:{phone}:{req.amount}:{datetime.now(timezone.utc).isoformat()}".encode()
+    ).hexdigest()[:24]
+
+    db = get_db()
+    now = datetime.now(timezone.utc).isoformat()
+
+    if rail == "SAFARICOM_STK":
+        gateway_resp = await _send_daraja_stk(phone, req.amount, req.account_ref, req.sale_idempotency_key)
+        provider_ref = gateway_resp.get("CheckoutRequestID")
+        status = "PENDING_WINDOW_90S"
+    elif rail == "AIRTEL_PUSH":
+        gateway_resp = await _send_airtel_push(phone, req.amount, request_id)
+        provider_ref = gateway_resp.get("data", {}).get("transaction", {}).get("id", request_id)
+        status = "PENDING_WINDOW_90S"
+    else:
+        gateway_resp = {"reason": "Non-STK bank/PesaLink/ported number; capture reference manually"}
+        provider_ref = None
+        status = "MANUAL_REF_REQUIRED"
+
+    doc = {
+        "request_id": request_id,
+        "rail": rail,
+        "target": req.target.strip(),
+        "normalized_phone": phone if len(phone) == 12 else None,
+        "amount": int(req.amount),
+        "sale_idempotency_key": req.sale_idempotency_key,
+        "provider_ref": provider_ref,
+        "status": status,
+        "created_at": now,
+    }
+    try:
+        db.prompt_requests.insert_one(doc)
+    except DuplicateKeyError:
+        pass
+
+    return {
+        "request_id": request_id,
+        "rail": rail,
+        "provider_ref": provider_ref,
+        "status": status,
+        "window_seconds": 90,
+        "gateway": gateway_resp,
+    }
+
+
+@app.get("/api/payments/stk/{checkout_request_id}")
+def get_stk_status(
+    checkout_request_id: str,
+    x_shop_token: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    require_shop_token(x_shop_token)
+    db = get_db()
+    doc = db.stk_requests.find_one({"checkout_request_id": checkout_request_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(status_code=404, detail="CheckoutRequestID not found")
+    return doc
 
 
 @app.post("/api/webhooks/mpesa")
@@ -307,6 +444,16 @@ def mpesa_webhook(payload: dict[str, Any]) -> dict[str, Any]:
                 }
             },
             return_document=ReturnDocument.AFTER,
+        )
+        db.prompt_requests.update_one(
+            {"provider_ref": checkout_id},
+            {
+                "$set": {
+                    "status": "CONFIRMED" if result_code == 0 else "FAILED",
+                    "mpesa_receipt": receipt,
+                    "updated_at": now,
+                }
+            },
         )
         if result_code == 0 and stk_doc and stk_doc.get("sale_idempotency_key"):
             db.sales.update_one(
