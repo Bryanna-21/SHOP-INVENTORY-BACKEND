@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: shop-inventory-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: MONGODB_DB
+        value: shop_inventory
+      - key: DARAJA_ENV
+        value: sandbox
+      - key: SHORTCODE
+        value: "174379"
+      - key: MONGODB_URI
+        sync: false
+      - key: SHOP_API_TOKEN
+        sync: false
+      - key: DARAJA_KEY
+        sync: false
+      - key: DARAJA_SECRET
+        sync: false
+      - key: DARAJA_PASSKEY
+        sync: false
+      - key: CALLBACK_URL
+        sync: false
